@@ -27,6 +27,13 @@ const fmtTs = (ts) => (ts ? new Date(ts * 1000).toLocaleString('vi-VN', {
   hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit', year: 'numeric',
 }) : '—');
 
+const fmtDay = (ts) => (ts ? new Date(ts * 1000).toLocaleDateString('vi-VN', {
+  day: '2-digit', month: '2-digit', year: 'numeric',
+}) : '—');
+const fmtTime = (ts) => (ts ? new Date(ts * 1000).toLocaleTimeString('vi-VN', {
+  hour: '2-digit', minute: '2-digit',
+}) : '—');
+
 // Ảnh: override img 'uploads/…' → /uploads/…; còn lại → /sync-media/…
 const UPLOAD_PREFIX = 'uploads/';
 const imgUrl = (p) => (!p ? null
@@ -219,9 +226,9 @@ async function renderOverview() {
     <p class="sub">Bức tranh tổng quan — sửa cửa hàng áp dụng ngay, danh mục cần bấm "⬆ Lên site".</p>
     <div class="stats">
       <div class="stat ${un ? 'hot' : ''}"><b>${un}</b><span>thay đổi chưa lên site</span></div>
-      <div class="stat"><b style="font-size:17px">${fmtTs(ov.lastPublish)}</b><span>lên site gần nhất</span></div>
-      <div class="stat"><b>${pub && pub.status === 'ok' && pub.items_count != null ? pub.items_count : '—'}</b><span>số mẫu lần lên cuối</span></div>
-      <div class="stat"><b style="font-size:17px">${pub ? (pub.status === 'ok' ? 'OK' : 'lỗi') : 'chưa chạy'}</b><span>trạng thái lần cuối</span></div>
+      <div class="stat"><b class="mid">${fmtDay(ov.lastPublish)}</b><span>lên site gần nhất · ${fmtTime(ov.lastPublish)}</span></div>
+      <div class="stat"><b>${pub && pub.status === 'ok' && pub.items_count != null ? pub.items_count : '—'}</b><span>mẫu trên site lần cuối</span></div>
+      <div class="stat"><b class="mid ${pub ? (pub.status === 'ok' ? 'ok' : 'err') : ''}">${pub ? (pub.status === 'ok' ? 'OK' : 'Lỗi') : 'Chưa chạy'}</b><span>kết quả lần lên cuối</span></div>
     </div>
     ${un ? '<p class="note">Có <b>' + un + '</b> thay đổi danh mục chưa lên site — bấm <b>⬆ Lên site</b> trên thanh trên để export.</p>' : ''}
     <div class="section">

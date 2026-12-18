@@ -157,6 +157,10 @@ img { display: block; }
   padding: 16px 18px;
 }
 .stat b { display: block; font-size: 28px; line-height: 1.2; color: var(--wine); }
+/* giá trị chữ (ngày, OK/Lỗi): nhỏ hơn số nhưng cao bằng 1 dòng số → label thẳng hàng */
+.stat b.mid { font-size: 20px; line-height: 1.68; letter-spacing: .3px; }
+.stat b.ok { color: var(--ok); }
+.stat b.err { color: var(--danger); }
 .stat span { color: var(--muted); font-size: 13px; }
 .stat.hot b { color: var(--warn); }
 
