@@ -11,8 +11,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 
 // --- .env (gitignored): CMS_PASSWORD, SITE_REPO, FLOWERS_DB, MEDIA_DIR ---------
@@ -63,6 +64,24 @@ const MEDIA_DIR = process.env.MEDIA_DIR
     ? path.resolve(SITE_REPO, PCFG.media)
     : path.dirname(FLOWERS_DB);
 const SYNC_BASE = path.dirname(FLOWERS_DB);   // gốc giải override img ('media/...', 'frames/...')
+
+// --- Watermark pipeline (Phase 0: wm_detect.py · Phase 1: Qwen Edit qua gpu_swap) ---
+// Job gỡ watermark chạy detached qua gpu_swap.sh (tắt qwen4 → Comfy → bật lại)
+// + qwen_watcher.sh để tự wake lại session OpenCode khi qwen4 sống lại.
+const COMFY_CLIENT = process.env.COMFY_CLIENT
+  ? path.resolve(process.env.COMFY_CLIENT)
+  : path.join(os.homedir(), 'wspace', 'comfy-client');
+const GPU_SWAP = path.join(COMFY_CLIENT, 'gpu_swap.sh');
+const COMFY_JOBS = path.join(COMFY_CLIENT, 'jobs');          // jobs/<NAME>/status.json + render.log
+const KOC_TOOLS = process.env.KOC_UTILS
+  ? path.resolve(process.env.KOC_UTILS)
+  : path.join(os.homedir(), 'wspace', 'koc-utils', 'tools'); // qwen_watcher.sh + watcher_*.json
+const WAKE_SESSION_FILE = path.join(KOC_TOOLS, 'wake_session.json'); // {sessionId} — session để wake
+const WM_DETECT = path.join(HERE, 'wm_detect.py');
+// Prompt Qwen Edit đã duyệt (12/12/2026) — giữ nguyên màu/bố cục, không make-up thêm
+const WM_PROMPT = 'Xóa mọi watermark, chữ ký, logo, dòng text của bên thứ ba trên ảnh. '
+  + 'Giữ nguyên 100% màu sắc, hình dáng, số lượng hoa, nền và bố cục gốc. '
+  + 'Không thêm gì mới, không làm đẹp thêm.';
 
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const MAX_BODY = 16 * 1024 * 1024;            // upload base64 ≤ ~12MB file
@@ -306,6 +325,16 @@ function catalogList(db, flowers) {
   const overrides = new Map();
   for (const r of db.prepare('SELECT * FROM catalog_overrides').all()) overrides.set(r.flower_id, r);
   const manual = db.prepare('SELECT * FROM catalog_manual ORDER BY created_ts DESC, id DESC').all();
+  // Watermark: kết quả quét + ảnh clean đã duyệt + job mới nhất (mới ghi đè cũ)
+  const wmScan = new Map();
+  for (const r of db.prepare('SELECT * FROM wm_scan').all()) wmScan.set(r.flower_id, r);
+  const cleanImg = new Map();
+  for (const r of db.prepare('SELECT * FROM clean_imgs').all()) cleanImg.set(r.flower_id, r);
+  const wmJob = new Map();
+  for (const r of db.prepare('SELECT * FROM wm_jobs ORDER BY id').all()) {
+    syncWmJob(db, r);   // đồng bộ status.json + result.json trước khi trả UI
+    wmJob.set(r.flower_id, r);
+  }
 
   let rows = [];
   if (flowers) {
@@ -327,6 +356,9 @@ function catalogList(db, flowers) {
   return {
     flowers: rows.map((r) => {
       const ov = overrides.get(r.id) || null;
+      const ws = wmScan.get(r.id) || null;
+      const cl = cleanImg.get(r.id) || null;
+      const wj = wmJob.get(r.id) || null;
       return {
         id: r.id,
         name: r.flower_name,
@@ -340,6 +372,10 @@ function catalogList(db, flowers) {
         nImg: r.n_img,
         mainImg: r.main_img,          // local_path thô (tương đối theo gốc sync) — null nếu chưa có ảnh
         vlmNote: r.vlm_note,
+        // Watermark: quét chưa / có bị flag / đã có ảnh clean duyệt rồi
+        wm: ws ? { hasWm: !!ws.has_wm, where: ws.wm_where, conf: ws.conf, scannedTs: ws.scanned_ts } : null,
+        clean: cl ? cl.img : null,    // 'uploads/clean/p<id>.<ext>' hoặc null
+        wmJob: wj ? { id: wj.id, status: wj.status, jobName: wj.job_name } : null,
         override: ov ? {
           name: ov.name, type: ov.type, price: ov.price, unit: ov.unit,
           img: ov.img, hidden: !!ov.hidden, note: ov.note, updatedTs: ov.updated_ts,
@@ -646,6 +682,245 @@ function rollback(req, res, db) {
   return { ok: true, rolledBack: hid };
 }
 
+// --- Watermark pipeline ---------------------------------------------------------------
+// Phase 0: wm_detect.py quét VLM (qwen4 :8082 — không cần gpu_swap).
+// Phase 1: job Qwen Edit qua gpu_swap.sh + qwen_watcher.sh (detached, fire-and-forget).
+// Review thủ công trong admin → approve copy ảnh vào uploads/clean/ (export dùng làm thumb).
+
+function readJsonSafe(p) {
+  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; }
+}
+
+function tailLog(jobName, lines = 30) {
+  try {
+    const txt = fs.readFileSync(path.join(COMFY_JOBS, jobName, 'render.log'), 'utf8').trim();
+    if (!txt) return null;
+    return txt.split('\n').slice(-lines).join('\n');
+  } catch { return null; }
+}
+
+// Đồng bộ row wm_jobs với status.json + result.json của job (gọi trước khi trả UI).
+// 'approved'/'rejected' là quyết định người dùng — không ghi đè.
+function syncWmJob(db, row) {
+  if (!row || row.status === 'approved' || row.status === 'rejected') return row;
+  const st = readJsonSafe(path.join(COMFY_JOBS, row.job_name, 'status.json'));
+  if (!st) return row;                       // chưa launch / chưa có status
+  if (st.status === 'done') {
+    const res = readJsonSafe(path.join(HERE, row.out_dir, 'result.json'));
+    const img = res && Array.isArray(res.images) && res.images[0] ? res.images[0] : null;
+    if (img && fs.existsSync(img)) {
+      const rel = path.relative(HERE, img).split(path.sep).join('/');
+      if (row.status !== 'done' || row.result_img !== rel) {
+        db.prepare('UPDATE wm_jobs SET status=?, result_img=?, err=NULL, updated_ts=? WHERE id=?')
+          .run('done', rel, now(), row.id);
+        row.status = 'done'; row.result_img = rel; row.err = null;
+      }
+      return row;
+    }
+    return row;                              // Comfy báo done nhưng chưa thấy file — chờ lượt poll sau
+  }
+  if (st.status === 'failed') {
+    const err = String(st.error || tailLog(row.job_name) || 'job thất bại').slice(0, 500);
+    if (row.status !== 'failed') {
+      db.prepare('UPDATE wm_jobs SET status=?, err=?, updated_ts=? WHERE id=?').run('failed', err, now(), row.id);
+      row.status = 'failed'; row.err = err;
+    }
+    return row;
+  }
+  row._live = st.status;                     // queued|stopping_qwen4|starting_comfy|running|...
+  return row;
+}
+
+function wmJobView(row) {
+  return {
+    id: row.id,
+    flowerId: row.flower_id,
+    seed: row.seed,
+    jobName: row.job_name,
+    status: row._live && !['done', 'failed'].includes(row.status) ? row._live : row.status,
+    srcImg: row.src_img,
+    outDir: row.out_dir,
+    resultImg: row.result_img,
+    resultUrl: row.result_img ? '/' + row.result_img : null,
+    err: row.err,
+    createdTs: row.created_ts,
+    updatedTs: row.updated_ts,
+  };
+}
+
+// --- Phase 0: quét watermark (wm_detect.py detached) --------------------------------
+let wmScanRunning = false;
+
+function postWmScan(req, res) {
+  if (wmScanRunning) return json(res, 409, { error: 'Đang có đợt quét chạy — chờ hoàn tất rồi quét tiếp' });
+  const body = parseJsonBody(req._body);
+  const args = [WM_DETECT];
+  if (body.all) args.push('--all');
+  wmScanRunning = true;
+  let child;
+  try {
+    child = spawn('python3', args, { cwd: HERE, detached: true, stdio: 'ignore' });
+  } catch (e) {
+    wmScanRunning = false;
+    throw Object.assign(new Error('Không spawn được wm_detect.py: ' + e.message), { code: 500 });
+  }
+  child.on('exit', () => { wmScanRunning = false; });
+  child.unref();
+  return json(res, 200, { ok: true, pid: child.pid, all: !!body.all });
+}
+
+function wmScanStatus(db) {
+  const scanned = db.prepare('SELECT COUNT(*) c FROM wm_scan').get().c;
+  const flagged = db.prepare('SELECT COUNT(*) c FROM wm_scan WHERE has_wm=1').get().c;
+  const open = db.prepare(`
+    SELECT COUNT(*) c FROM wm_scan s
+    WHERE s.has_wm=1
+      AND NOT EXISTS (SELECT 1 FROM clean_imgs c WHERE c.flower_id=s.flower_id)
+  `).get().c;
+  return { ok: true, running: wmScanRunning, scanned, flagged, flaggedOpen };
+}
+
+// --- Phase 1: job gỡ watermark (Qwen Edit qua gpu_swap) ------------------------------
+function resolveWmSource(db, flowers, flowerId) {
+  // Ưu tiên giống export_catalog: override img > main_img (media id nhỏ nhất)
+  const ov = db.prepare('SELECT img FROM catalog_overrides WHERE flower_id=?').get(flowerId);
+  let rel = ov && ov.img ? ov.img : null;
+  if (!rel && flowers) {
+    const m = flowers.prepare(
+      "SELECT local_path FROM media WHERE flower_id=? AND downloaded=1 AND kind='image' ORDER BY id LIMIT 1"
+    ).get(flowerId);
+    rel = m ? m.local_path : null;
+  }
+  if (!rel) throw Object.assign(new Error(`Hoa #${flowerId} chưa có ảnh nào để gỡ watermark`), { code: 400 });
+  const base = rel.startsWith('uploads/') ? HERE : SYNC_BASE;
+  const abs = safeJoin(base, rel);
+  if (!abs || !fs.existsSync(abs)) throw Object.assign(new Error('Ảnh nguồn không tồn tại: ' + rel), { code: 400 });
+  return { rel, abs };
+}
+
+function postWmJob(req, res, db) {
+  const body = parseJsonBody(req._body);
+  const flowerId = Number(body.flower_id);
+  if (!Number.isInteger(flowerId) || flowerId <= 0) {
+    throw Object.assign(new Error('flower_id không hợp lệ'), { code: 400 });
+  }
+  const active = db.prepare("SELECT job_name FROM wm_jobs WHERE flower_id=? AND status IN ('queued','running')").get(flowerId);
+  if (active) throw Object.assign(new Error(`Hoa #${flowerId} đang có job ${active.job_name} chạy — chờ hoàn tất`), { code: 409 });
+
+  const flowers = openFlowers();
+  let target;
+  try { target = resolveWmSource(db, flowers, flowerId); } finally { flowers?.close(); }
+
+  const seed = Number.isInteger(body.seed) ? body.seed : Math.floor(Math.random() * 2147483647);
+  const jobName = `wm-${flowerId}-${now()}`;
+  const outRel = path.posix.join('uploads', 'wm', jobName) + '/';
+  const outAbs = path.join(HERE, outRel);
+  fs.mkdirSync(outAbs, { recursive: true });
+
+  const ts = now();
+  const info = db.prepare(
+    `INSERT INTO wm_jobs(flower_id, seed, job_name, status, src_img, out_dir, created_ts, updated_ts)
+     VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)`
+  ).run(flowerId, seed, jobName, target.rel, outRel, ts, ts);
+  const jobId = Number(info.lastInsertRowid);
+
+  // Launch detached: gpu_swap.sh tắt qwen4 → make edit-image → bật qwen4 lại.
+  // spawn argv array (gpu_swap exec thẳng, không qua shell) — prompt tiếng Việt + space an toàn.
+  let gpuErr = null;
+  try {
+    const gpu = spawn(GPU_SWAP, ['--name', jobName, '--delay', '10', '--', 'make',
+      'edit-image',
+      `IMAGE=${target.abs}`,
+      `QWEN_PROMPT=${WM_PROMPT}`,
+      `OUTPUT_DIR=${outAbs}`,
+      `SEED=${seed}`,
+    ], { cwd: COMFY_CLIENT, detached: true, stdio: 'ignore' });
+    gpu.on('error', (e) => { gpuErr = e.message; });
+    gpu.unref();
+
+    // Watcher: poll health qwen4, khi sống lại inject prompt vào session OpenCode
+    // (sessionId đọc từ wake_session.json — agent tự đọc status.json + result.json).
+    const wake = readJsonSafe(WAKE_SESSION_FILE);
+    if (wake && wake.sessionId) {
+      const cfgFile = path.join(KOC_TOOLS, `watcher_${jobName}.json`);
+      fs.writeFileSync(cfgFile, JSON.stringify({
+        sessionId: wake.sessionId,
+        message: `qwen4 đã live lại. Kiểm tra job gỡ watermark CMS Thu Ngân: `
+          + `cat ~/wspace/comfy-client/jobs/${jobName}/status.json rồi xem kết quả `
+          + `(/home/phserver/opencode-workspace/first-repo/thungan-floral-cms/${outRel}result.json — nếu có), `
+          + `báo cáo kết quả cho user rồi làm tiếp phần còn lại.`,
+        jobName,
+        fireAfterSec: 0,
+      }, null, 2));
+      const w = spawn('bash', [path.join(KOC_TOOLS, 'qwen_watcher.sh'), cfgFile], { detached: true, stdio: 'ignore' });
+      w.on('error', () => { /* watcher lỗi thì UI vẫn tự poll */ });
+      w.unref();
+    } else {
+      console.warn(`[cms] ${jobName}: thiếu ${WAKE_SESSION_FILE} — không wake được session (UI tự poll job)`);
+    }
+  } catch (e) {
+    gpuErr = e.message;
+  }
+
+  backupDb(db);
+  addHistory(db, 'wm', 'job', null, { flowerId, jobId, jobName, seed, src: target.rel, launchError: gpuErr || undefined });
+  if (gpuErr) {
+    db.prepare("UPDATE wm_jobs SET status='failed', err=?, updated_ts=? WHERE id=?").run('Launch thất bại: ' + gpuErr, now(), jobId);
+    return json(res, 500, { ok: false, error: 'Không launch được job: ' + gpuErr, jobId });
+  }
+  return json(res, 200, {
+    ok: true,
+    job: { id: jobId, flowerId, jobName, status: 'queued', srcImg: target.rel, seed, outDir: outRel },
+  });
+}
+
+function wmJobsList(db) {
+  const rows = db.prepare('SELECT * FROM wm_jobs ORDER BY id DESC LIMIT 50').all();
+  for (const r of rows) syncWmJob(db, r);
+  return { ok: true, jobs: rows.map(wmJobView) };
+}
+
+function wmJobOne(db, id) {
+  const row = db.prepare('SELECT * FROM wm_jobs WHERE id=?').get(id);
+  if (!row) throw Object.assign(new Error('Không tìm thấy job'), { code: 404 });
+  syncWmJob(db, row);
+  return { ok: true, job: wmJobView(row) };
+}
+
+// --- Review: approve (copy vào uploads/clean/) / reject ------------------------------
+function wmDecision(req, res, db, decision) {
+  const body = parseJsonBody(req._body);
+  const jobId = Number(body.job_id);
+  const row = db.prepare('SELECT * FROM wm_jobs WHERE id=?').get(jobId);
+  if (!row) throw Object.assign(new Error('Không tìm thấy job'), { code: 404 });
+  syncWmJob(db, row);
+
+  if (decision === 'approve') {
+    if (row.status !== 'done' || !row.result_img) {
+      throw Object.assign(new Error('Job chưa xong hoặc không có ảnh kết quả'), { code: 409 });
+    }
+    const srcAbs = path.join(HERE, row.result_img);
+    if (!fs.existsSync(srcAbs)) throw Object.assign(new Error('File kết quả không tồn tại: ' + row.result_img), { code: 409 });
+    const ext = path.extname(srcAbs).toLowerCase() || '.png';
+    const cleanRel = path.posix.join('uploads', 'clean', `p${row.flower_id}${ext}`);
+    const cleanAbs = path.join(HERE, cleanRel);
+    fs.mkdirSync(path.dirname(cleanAbs), { recursive: true });
+    fs.copyFileSync(srcAbs, cleanAbs);
+    backupDb(db);
+    db.prepare(`INSERT INTO clean_imgs(flower_id, img, job_id, created_ts) VALUES (?,?,?,?)
+                ON CONFLICT(flower_id) DO UPDATE SET img=excluded.img, job_id=excluded.job_id, created_ts=excluded.created_ts`)
+      .run(row.flower_id, cleanRel, jobId, now());
+    db.prepare("UPDATE wm_jobs SET status='approved', updated_ts=? WHERE id=?").run(now(), jobId);
+    addHistory(db, 'wm', 'approve', null, { flowerId: row.flower_id, jobId, img: cleanRel });
+    return json(res, 200, { ok: true, clean: cleanRel });
+  }
+
+  backupDb(db);
+  db.prepare("UPDATE wm_jobs SET status='rejected', updated_ts=? WHERE id=?").run(now(), jobId);
+  addHistory(db, 'wm', 'reject', null, { flowerId: row.flower_id, jobId });
+  return json(res, 200, { ok: true });
+}
+
 // --- Publish -------------------------------------------------------------------------------
 let publishing = false;
 
@@ -908,6 +1183,30 @@ function route(req, res, pathname, ip) {
     // Đổi mật khẩu
     if (pathname === '/api/cms/password' && m === 'POST') {
       return json(res, 200, changePassword(req, res, db));
+    }
+
+    // --- Watermark pipeline ---
+    if (pathname === '/api/cms/wm-scan' && m === 'POST') {
+      return postWmScan(req, res);
+    }
+    if (pathname === '/api/cms/wm-scan-status' && m === 'GET') {
+      return json(res, 200, wmScanStatus(db));
+    }
+    if (pathname === '/api/cms/wm-job' && m === 'POST') {
+      return postWmJob(req, res, db);
+    }
+    if (pathname === '/api/cms/wm-jobs' && m === 'GET') {
+      return json(res, 200, wmJobsList(db));
+    }
+    mm = pathname.match(/^\/api\/cms\/wm-job\/(\d+)$/);
+    if (mm && m === 'GET') {
+      return json(res, 200, wmJobOne(db, Number(mm[1])));
+    }
+    if (pathname === '/api/cms/wm-approve' && m === 'POST') {
+      return wmDecision(req, res, db, 'approve');
+    }
+    if (pathname === '/api/cms/wm-reject' && m === 'POST') {
+      return wmDecision(req, res, db, 'reject');
     }
 
     return json(res, 404, { error: 'Không tìm thấy endpoint' });
