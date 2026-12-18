@@ -777,7 +777,7 @@ function wmScanStatus(db) {
     WHERE s.has_wm=1
       AND NOT EXISTS (SELECT 1 FROM clean_imgs c WHERE c.flower_id=s.flower_id)
   `).get().c;
-  return { ok: true, running: wmScanRunning, scanned, flagged, flaggedOpen };
+  return { ok: true, running: wmScanRunning, scanned, flagged, flaggedOpen: open };
 }
 
 // --- Phase 1: job gỡ watermark (Qwen Edit qua gpu_swap) ------------------------------
