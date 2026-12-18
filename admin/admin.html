@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quản trị · Thu Ngân Floral</title>
+<link rel="icon" href="/favicon.png">
+<link rel="stylesheet" href="/admin/admin.css">
+</head>
+<body>
+
+<!-- ══ Đăng nhập ══ -->
+<div id="login" class="login" hidden>
+  <form id="loginForm" class="login-card" autocomplete="off">
+    <div class="login-brand">Thu Ngân Floral</div>
+    <p class="login-sub">bảng điều hành · hoa tươi giao nhanh</p>
+    <label class="f">Mật khẩu
+      <input type="password" id="loginPass" required autocomplete="current-password">
+    </label>
+    <button class="btn solid wide" type="submit" id="loginBtn">Đăng nhập</button>
+    <p id="loginErr" class="err" hidden></p>
+  </form>
+</div>
+
+<!-- ══ Ứng dụng ══ -->
+<div id="app" hidden>
+  <header class="top">
+    <div class="top-in">
+      <div class="brand-wrap">
+        <span class="brand">Thu Ngân Floral</span>
+        <small>quản trị</small>
+      </div>
+      <nav class="tabs" id="tabs">
+        <button data-tab="overview" class="on">Tổng quan</button>
+        <button data-tab="shop">Cửa hàng</button>
+        <button data-tab="catalog">Danh mục <span id="unpubBadge" class="badge" hidden></span></button>
+        <button data-tab="history">Lịch sử</button>
+      </nav>
+      <div class="top-actions">
+        <button id="btnPublish" class="btn solid" title="Chạy export, đưa thay đổi danh mục lên site">⬆ Lên site</button>
+        <a class="btn" href="/" target="_blank" rel="noopener">Xem site ↗</a>
+        <button id="btnPass" class="btn ghost">Đổi mật khẩu</button>
+        <button id="btnLogout" class="btn ghost">Đăng xuất</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main">
+    <section id="tab-overview" class="pane"></section>
+    <section id="tab-shop" class="pane" hidden></section>
+    <section id="tab-catalog" class="pane" hidden></section>
+    <section id="tab-history" class="pane" hidden></section>
+  </main>
+</div>
+
+<!-- ══ Modal + toast ══ -->
+<div id="modal" class="modal" hidden><div class="modal-box" id="modalBox"></div></div>
+<div id="toast" class="toast" hidden></div>
+
+<script src="/admin/admin.js"></script>
+</body>
+</html>

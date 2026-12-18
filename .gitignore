@@ -1,0 +1,11 @@
+# Dữ liệu + secrets — KHÔNG commit
+cms.db
+cms.db-shm
+cms.db-wal
+cms.db.bak-*
+.env
+__pycache__/
+*.pyc
+
+# Ảnh upload qua CMS (chỉ chạy local)
+uploads/
