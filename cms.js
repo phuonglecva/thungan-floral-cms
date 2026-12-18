@@ -520,6 +520,56 @@ function deleteOverride(req, res, db, flowerId) {
   return { ok: true };
 }
 
+// Bulk ẩn/hiện — chọn nhiều dòng trong admin danh mục.
+// Chỉ chạm vào cột `hidden` (+ updated_ts), giữ nguyên các field override khác.
+// Hoa chưa có override mà "Hiện" → bỏ qua (đang hiện sẵn, khỏi tạo override rác).
+function bulkHidden(req, res, db) {
+  const body = parseJsonBody(req._body);
+  const hidden = body.hidden ? 1 : 0;
+  const flowerIds = [...new Set((Array.isArray(body.flowers) ? body.flowers : [])
+    .map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  const manualIds = [...new Set((Array.isArray(body.manual) ? body.manual : [])
+    .map((s) => String(s).trim()).filter((s) => /^m\d+$/.test(s)))];
+  if (!flowerIds.length && !manualIds.length) {
+    throw Object.assign(new Error('Chưa chọn dòng nào'), { code: 400 });
+  }
+  if (flowerIds.length + manualIds.length > 500) {
+    throw Object.assign(new Error('Quá nhiều — mỗi lần tối đa 500 dòng'), { code: 400 });
+  }
+
+  backupDb(db);
+  let changed = 0;
+  db.exec('BEGIN');
+  try {
+    const ts = now();
+    const getOv = db.prepare('SELECT * FROM catalog_overrides WHERE flower_id=?');
+    const upOv = db.prepare(`
+      INSERT INTO catalog_overrides(flower_id, name, type, price, unit, img, hidden, note, updated_ts)
+      VALUES (?, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?)
+      ON CONFLICT(flower_id) DO UPDATE SET hidden=excluded.hidden, updated_ts=excluded.updated_ts
+    `);
+    for (const id of flowerIds) {
+      const before = getOv.get(id) || null;
+      if (before && before.hidden === hidden) continue;   // đã đúng trạng thái
+      if (!before && hidden === 0) continue;              // chưa có override = đang hiện
+      upOv.run(id, hidden, ts);
+      addHistory(db, 'override', before ? 'update' : 'create', before, { flower_id: id, hidden });
+      changed++;
+    }
+    const getM = db.prepare('SELECT * FROM catalog_manual WHERE id=?');
+    const upM = db.prepare('UPDATE catalog_manual SET hidden=?, updated_ts=? WHERE id=?');
+    for (const id of manualIds) {
+      const before = getM.get(id) || null;
+      if (!before || before.hidden === hidden) continue;
+      upM.run(hidden, ts, id);
+      addHistory(db, 'manual', 'update', before, { id, hidden });
+      changed++;
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return { ok: true, changed };
+}
+
 function deleteManual(req, res, db, id) {
   const before = db.prepare('SELECT * FROM catalog_manual WHERE id=?').get(id);
   if (!before) throw Object.assign(new Error('Không tìm thấy mẫu ' + id), { code: 404 });
@@ -671,7 +721,9 @@ function serveAdmin(pathname, res) {
   if (rel.includes('..')) { res.writeHead(403); return res.end('Forbidden'); }
   const file = safeJoin(ADMIN_DIR, rel);
   if (!file) { res.writeHead(403); return res.end('Forbidden'); }
-  sendFile(res, file, pathname.startsWith('/admin/') ? 'public, max-age=300' : 'no-cache');
+  // HTML luôn no-cache (deploy có hiệu lực ngay); asset giữ 300s + ?v= trong admin.html
+  const isHtml = rel.endsWith('.html');
+  sendFile(res, file, isHtml ? 'no-cache' : 'public, max-age=300');
 }
 
 function serveUploads(pathname, res) {
@@ -809,6 +861,11 @@ function route(req, res, pathname, ip) {
     }
     if (mm && m === 'DELETE') {
       return json(res, 200, deleteOverride(req, res, db, Number(mm[1])));
+    }
+
+    // Bulk ẩn/hiện nhiều dòng (checkbox trong admin danh mục)
+    if (pathname === '/api/cms/bulk-hidden' && m === 'POST') {
+      return json(res, 200, bulkHidden(req, res, db));
     }
 
     // Manual CRUD

@@ -389,7 +389,11 @@ async function refreshOverview() {
 }
 
 // ── Danh mục ─────────────────────────────────────────────────────────────────
-const CAT_FILTER = { q: '', type: '', state: 'all' };
+const CAT_FILTER = { q: '', type: '', state: 'all', page: 1 };
+const CAT_SEL = new Set();      // key dòng đã chọn: 'f:<flower_id>' | 'm:<manual_id>'
+const CAT_PAGE_SIZE = 24;
+let CAT_ITEMS = [];             // danh sách đã lọc + phân trang của lần render cuối (để select-all/bulk)
+let CAT_FILTERED_ALL = [];      // toàn bộ kết quả lọc (cross-page) — cho "Chọn tất cả"
 
 async function loadCatalog() {
   const pane = $('#tab-catalog');
@@ -428,33 +432,94 @@ function renderCatalog() {
         <option value="vis" ${CAT_FILTER.state === 'vis' ? 'selected' : ''}>Đang hiện</option>
         <option value="hid" ${CAT_FILTER.state === 'hid' ? 'selected' : ''}>Đã ẩn</option>
       </select>
+      <label class="check selall" title="Chọn toàn bộ kết quả lọc (kể cả các trang khác)">
+        <input type="checkbox" id="selAll"> Chọn tất cả
+      </label>
       <button class="btn solid" id="btnAddManual">＋ Thêm mẫu</button>
     </div>
-    <div class="grid" id="catGrid"></div>`;
+    <div class="selbar" id="catSelBar" hidden>
+      <span id="selCount"></span>
+      <span class="sp"></span>
+      <button class="btn small" id="bulkHide">🙈 Ẩn khỏi site</button>
+      <button class="btn small" id="bulkShow">👁 Hiện trên site</button>
+      <button class="btn small" id="selClear">Bỏ chọn</button>
+    </div>
+    <div class="grid" id="catGrid"></div>
+    <div class="pager" id="catPager"></div>`;
 
-  $('#catQ').addEventListener('input', (e) => { CAT_FILTER.q = e.target.value; renderGrid(); });
-  $('#catType').addEventListener('change', (e) => { CAT_FILTER.type = e.target.value; renderGrid(); });
-  $('#catState').addEventListener('change', (e) => { CAT_FILTER.state = e.target.value; renderGrid(); });
+  $('#catQ').addEventListener('input', (e) => { CAT_FILTER.q = e.target.value; CAT_FILTER.page = 1; renderGrid(); });
+  $('#catType').addEventListener('change', (e) => { CAT_FILTER.type = e.target.value; CAT_FILTER.page = 1; renderGrid(); });
+  $('#catState').addEventListener('change', (e) => { CAT_FILTER.state = e.target.value; CAT_FILTER.page = 1; renderGrid(); });
   $('#btnAddManual').addEventListener('click', () => openManualModal(null));
+  $('#selAll').addEventListener('change', (e) => {
+    if (e.target.checked) CAT_FILTERED_ALL.forEach((it) => CAT_SEL.add(it.key));
+    else CAT_SEL.clear();
+    paintSelection();
+  });
+  $('#selClear').addEventListener('click', () => { CAT_SEL.clear(); paintSelection(); });
+  $('#bulkHide').addEventListener('click', () => bulkHidden(1));
+  $('#bulkShow').addEventListener('click', () => bulkHidden(0));
   renderGrid();
+}
+
+// Gom mẫu tay + hoa Zalo thành 1 danh sách áp cùng bộ lọc (mẫu tay đứng trước, như cũ)
+function filterCatalogItems() {
+  const cat = S.cat;
+  const q = CAT_FILTER.q.trim().toLowerCase();
+  const items = [];
+  for (const m of cat.manual) {
+    const hid = !!m.hidden;
+    if (CAT_FILTER.type && m.type !== CAT_FILTER.type) continue;
+    if (CAT_FILTER.state === 'vis' && hid) continue;
+    if (CAT_FILTER.state === 'hid' && !hid) continue;
+    if (q && !(String(m.name).toLowerCase().includes(q) || String(m.type).toLowerCase().includes(q))) continue;
+    items.push({ kind: 'm', key: 'm:' + m.id });
+  }
+  for (const f of cat.flowers) {
+    const ov = f.override;
+    const hid = !!(ov && ov.hidden);
+    if (CAT_FILTER.type && flowerType(f) !== CAT_FILTER.type) continue;
+    if (CAT_FILTER.state === 'vis' && hid) continue;
+    if (CAT_FILTER.state === 'hid' && !hid) continue;
+    if (q && !(flowerName(f).toLowerCase().includes(q) ||
+      String(f.caption || '').toLowerCase().includes(q) ||
+      String(f.id) === q.replace('#', ''))) continue;
+    items.push({ kind: 'f', key: 'f:' + f.id });
+  }
+  return items;
 }
 
 function renderGrid() {
   const grid = $('#catGrid');
   const cat = S.cat;
-  const q = CAT_FILTER.q.trim().toLowerCase();
-  let flowers = cat.flowers;
-  if (CAT_FILTER.type) flowers = flowers.filter((f) => flowerType(f) === CAT_FILTER.type);
-  if (CAT_FILTER.state === 'vis') flowers = flowers.filter((f) => !(f.override && f.override.hidden));
-  if (CAT_FILTER.state === 'hid') flowers = flowers.filter((f) => f.override && f.override.hidden);
-  if (q) {
-    flowers = flowers.filter((f) =>
-      flowerName(f).toLowerCase().includes(q) ||
-      String(f.caption || '').toLowerCase().includes(q) ||
-      String(f.id) === q.replace('#', ''));
-  }
 
-  const cards = flowers.map((f) => {
+  const filtered = filterCatalogItems();
+  CAT_FILTERED_ALL = filtered;
+
+  const pages = Math.max(1, Math.ceil(filtered.length / CAT_PAGE_SIZE));
+  if (CAT_FILTER.page > pages) CAT_FILTER.page = pages;
+  if (CAT_FILTER.page < 1) CAT_FILTER.page = 1;
+  const start = (CAT_FILTER.page - 1) * CAT_PAGE_SIZE;
+  const items = filtered.slice(start, start + CAT_PAGE_SIZE);
+  CAT_ITEMS = items;
+
+  const cards = items.map((it) => {
+    if (it.kind === 'm') {
+      const m = cat.manual.find((x) => x.id === it.key.slice(2));
+      if (!m) return '';
+      return cardHtml({
+        key: it.key,
+        hidden: !!m.hidden,
+        cls: m.hidden ? 'is-hidden' : '',
+        dataAttr: `data-mid="${esc(m.id)}"`,
+        img: imgUrl(m.img) ? `<img src="${esc(imgUrl(m.img))}" alt="" loading="lazy">` : '<div class="no-img">chưa có ảnh</div>',
+        name: m.name,
+        meta: `<span class="chip">${esc(m.type)}</span><span class="price">${fmtVND(m.price)}</span><span class="unit">/ ${esc(m.unit)}</span>`,
+        tags: `<span class="tag t-manual">thêm tay</span>${m.hidden ? '<span class="tag t-hidden">đang ẩn</span>' : ''}`,
+      });
+    }
+    const f = cat.flowers.find((x) => x.id === Number(it.key.slice(2)));
+    if (!f) return '';
     const ov = f.override;
     const hidden = !!(ov && ov.hidden);
     const ovImg = ov && ov.img ? imgUrl(ov.img) : null;
@@ -468,45 +533,126 @@ function renderGrid() {
     if (isLowConf(f)) tags.push('<span class="tag t-ai">AI ' + esc(f.confidence) + '</span>');
     if (isUnpublished(f)) tags.push('<span class="tag t-unpub">chưa lên site</span>');
     tags.push('<span class="tag">' + f.nImg + ' ảnh</span>');
-    return `
-      <div class="card ${hidden ? 'is-hidden' : ''}" data-id="${f.id}" title="Bấm để sửa">
-        <div class="card-img">${img ? `<img src="${esc(thumb || img)}" alt="" loading="lazy"${thumb ? ` onerror="this.onerror=null;this.src='${esc(img)}'"` : ''}>` : '<div class="no-img">chưa có ảnh</div>'}</div>
-        <div class="card-body">
-          <div class="card-name">${esc(flowerName(f))}</div>
-          <div class="card-meta">
-            <span class="chip">${esc(flowerType(f))}</span>
-            <span class="price">${fmtVND(flowerPrice(f))}</span>
-            <span class="unit">/ ${esc((ov && ov.unit) || f.unit || 'bó')}</span>
-          </div>
-          <div class="badges">${tags.join('')}</div>
-        </div>
-      </div>`;
+    return cardHtml({
+      key: it.key,
+      hidden,
+      cls: hidden ? 'is-hidden' : '',
+      dataAttr: `data-id="${f.id}"`,
+      img: img ? `<img src="${esc(thumb || img)}" alt="" loading="lazy"${thumb ? ` onerror="this.onerror=null;this.src='${esc(img)}'"` : ''}>` : '<div class="no-img">chưa có ảnh</div>',
+      name: flowerName(f),
+      meta: `<span class="chip">${esc(flowerType(f))}</span><span class="price">${fmtVND(flowerPrice(f))}</span><span class="unit">/ ${esc((ov && ov.unit) || f.unit || 'bó')}</span>`,
+      tags: tags.join(''),
+    });
   });
 
-  const manualCards = cat.manual.map((m) => `
-    <div class="card ${m.hidden ? 'is-hidden' : ''}" data-mid="${esc(m.id)}" title="Bấm để sửa">
-      <div class="card-img">${imgUrl(m.img) ? `<img src="${esc(imgUrl(m.img))}" alt="" loading="lazy">` : '<div class="no-img">chưa có ảnh</div>'}</div>
-      <div class="card-body">
-        <div class="card-name">${esc(m.name)}</div>
-        <div class="card-meta">
-          <span class="chip">${esc(m.type)}</span>
-          <span class="price">${fmtVND(m.price)}</span>
-          <span class="unit">/ ${esc(m.unit)}</span>
-        </div>
-        <div class="badges">
-          <span class="tag t-manual">thêm tay</span>
-          ${m.hidden ? '<span class="tag t-hidden">đang ẩn</span>' : ''}
-        </div>
-      </div>
-    </div>`);
-
-  grid.innerHTML = manualCards.concat(cards).join('') || '<p class="empty">Không có hoa khớp bộ lọc.</p>';
+  grid.innerHTML = cards.join('') || '<p class="empty">Không có hoa khớp bộ lọc.</p>';
   grid.onclick = (e) => {
+    if (e.target.closest('.card-check')) return; // chọn dòng → không mở modal sửa
     const c = e.target.closest('.card');
     if (!c) return;
     if (c.dataset.mid) openManualModal(c.dataset.mid);
     else if (c.dataset.id) openFlowerModal(Number(c.dataset.id));
   };
+
+  renderPager(filtered.length, pages);
+  paintSelection();
+}
+
+function cardHtml(o) {
+  return `
+    <div class="card ${o.cls}${CAT_SEL.has(o.key) ? ' sel' : ''}" ${o.dataAttr} title="Bấm để sửa">
+      <label class="card-check" title="Chọn dòng này"><input type="checkbox" data-key="${esc(o.key)}" ${CAT_SEL.has(o.key) ? 'checked' : ''}></label>
+      <div class="card-img">${o.img}</div>
+      <div class="card-body">
+        <div class="card-name">${esc(o.name)}</div>
+        <div class="card-meta">${o.meta}</div>
+        <div class="badges">${o.tags}</div>
+      </div>
+    </div>`;
+}
+
+// Checkbox đổi trạng thái → chỉ paint lại, không re-render grid
+document.addEventListener('change', (e) => {
+  const box = e.target.closest('#catGrid .card-check input');
+  if (!box) return;
+  if (box.checked) CAT_SEL.add(box.dataset.key);
+  else CAT_SEL.delete(box.dataset.key);
+  paintSelection();
+});
+
+function paintSelection() {
+  // Đồng bộ checkbox trong grid + class .sel (kể cả khi select-all)
+  document.querySelectorAll('#catGrid .card').forEach((c) => {
+    const box = c.querySelector('.card-check input');
+    if (!box) return;
+    const on = CAT_SEL.has(box.dataset.key);
+    box.checked = on;
+    c.classList.toggle('sel', on);
+  });
+  // Selbar
+  const bar = $('#catSelBar');
+  const n = CAT_SEL.size;
+  bar.hidden = n === 0;
+  if (n) {
+    const nF = [...CAT_SEL].filter((k) => k.startsWith('f:')).length;
+    const nM = n - nF;
+    $('#selCount').innerHTML = `Đã chọn <b>${n}</b> dòng${nM ? ` (${nF} hoa · ${nM} mẫu tay)` : ''}`;
+  }
+  // "Chọn tất cả" — checked/indeterminate theo toàn bộ kết quả lọc
+  const all = $('#selAll');
+  if (all) {
+    const total = CAT_FILTERED_ALL.length;
+    const picked = CAT_FILTERED_ALL.filter((it) => CAT_SEL.has(it.key)).length;
+    all.checked = total > 0 && picked === total;
+    all.indeterminate = picked > 0 && picked < total;
+    all.closest('.selall').title = total ? `Chọn toàn bộ ${total} kết quả lọc` : 'Không có kết quả nào';
+  }
+}
+
+function renderPager(total, pages) {
+  const pager = $('#catPager');
+  if (!total || pages <= 1) { pager.innerHTML = total ? `<span class="pg-info">${total} kết quả</span>` : ''; return; }
+  const cur = CAT_FILTER.page;
+  // Số trang: luôn có 1, cuối, và cửa sổ quanh trang hiện tại
+  const nums = new Set([1, pages, cur - 1, cur, cur + 1]);
+  const list = [...nums].filter((n) => n >= 1 && n <= pages).sort((a, b) => a - b);
+  let html = `<button class="pg" data-pg="${cur - 1}" ${cur <= 1 ? 'disabled' : ''} title="Trang trước">‹</button>`;
+  let prev = 0;
+  for (const n of list) {
+    if (n - prev > 1) html += '<span class="pg-gap">…</span>';
+    html += `<button class="pg${n === cur ? ' cur' : ''}" data-pg="${n}">${n}</button>`;
+    prev = n;
+  }
+  html += `<button class="pg" data-pg="${cur + 1}" ${cur >= pages ? 'disabled' : ''} title="Trang sau">›</button>`;
+  html += `<span class="pg-info">Trang ${cur}/${pages} · ${total} kết quả</span>`;
+  pager.innerHTML = html;
+  pager.onclick = (e) => {
+    const b = e.target.closest('.pg[data-pg]');
+    if (!b || b.disabled) return;
+    const p = Number(b.dataset.pg);
+    if (!Number.isFinite(p) || p === cur) return;
+    CAT_FILTER.page = p;
+    renderGrid();
+    $('#catGrid').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  };
+}
+
+// Bulk ẩn/hiện các dòng đã chọn (cross-page)
+async function bulkHidden(hidden) {
+  const flowers = [...CAT_SEL].filter((k) => k.startsWith('f:')).map((k) => Number(k.slice(2)));
+  const manual = [...CAT_SEL].filter((k) => k.startsWith('m:')).map((k) => k.slice(2));
+  if (!flowers.length && !manual.length) return toast('Chưa chọn dòng nào', 'err');
+  const act = hidden ? 'Ẩn khỏi site' : 'Hiện trên site';
+  if (!confirm(`${act} ${CAT_SEL.size} dòng đã chọn? (thay đổi áp dụng ngay — nhớ "⬆ Lên site" để đẩy ra site)`)) return;
+  try {
+    const r = await api('POST', '/api/cms/bulk-hidden', { flowers, manual, hidden });
+    toast(`Đã ${hidden ? 'ẩn' : 'hiện'} ${r.changed} dòng — nhớ "⬆ Lên site"`, 'ok');
+    CAT_SEL.clear();
+    await Promise.all([refreshOverview(), loadCatalog()]);
+  } catch (e) {
+    if (e.status === 401) return showLogin();
+    return toast(e.message, 'err');
+  }
 }
 
 // ── Modal sửa hoa (override) ─────────────────────────────────────────────────
