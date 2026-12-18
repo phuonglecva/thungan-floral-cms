@@ -79,6 +79,37 @@ CREATE TABLE IF NOT EXISTS cms_auth(
   salt       TEXT NOT NULL,                -- hex
   updated_ts INTEGER NOT NULL
 );
+
+-- --- Watermark pipeline (Phase 0: detect · Phase 1: remove via Qwen Edit) ------
+CREATE TABLE IF NOT EXISTS wm_scan(
+  flower_id  INTEGER PRIMARY KEY,
+  img        TEXT    NOT NULL,           -- đường dẫn tương đối đã quét
+  has_wm     INTEGER NOT NULL,           -- 0 | 1
+  wm_where   TEXT,                       -- mô tả vị trí (nguồn: VLM)
+  conf       REAL,
+  scanned_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wm_jobs(
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  flower_id  INTEGER NOT NULL,
+  seed       INTEGER NOT NULL,
+  job_name   TEXT    NOT NULL,           -- tên job trong ~/wspace/comfy-client/jobs/
+  status     TEXT    NOT NULL,           -- queued|running|done|failed|approved|rejected
+  src_img    TEXT    NOT NULL,           -- ảnh nguồn (cùng kiểu rel với override img)
+  out_dir    TEXT    NOT NULL,           -- 'uploads/wm/<job_name>/' tương đối theo cms/
+  result_img TEXT,                       -- 'uploads/wm/<job>/<file>' khi done
+  err        TEXT,
+  created_ts INTEGER NOT NULL,
+  updated_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clean_imgs(
+  flower_id  INTEGER PRIMARY KEY,
+  img        TEXT NOT NULL,              -- 'uploads/clean/p<flower_id>.<ext>' (đã review)
+  job_id     INTEGER,
+  created_ts INTEGER NOT NULL
+);
 """
 
 # --- Seed settings ------------------------------------------------------------
