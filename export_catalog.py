@@ -20,7 +20,8 @@ Quy tắc dữ liệu:
   - Dedup theo (tên lõi không số/giá, giá) — giữ bản posted_ts mới nhất.
   - Giá: ưu tiên giá niêm yết trong tên/caption ("320k/50 bông"); fallback price_vnd.
   - Type: keyword tên → keyword caption/vlm_note → cột flower_type → "khác".
-  - Ảnh chính: media.id nhỏ nhất đã download; override img ghi đè.
+  - Ảnh chính: media.id nhỏ nhất đã download; override img ghi đè; ảnh clean đã duyệt
+    (uploads/clean/, gỡ watermark bên thứ ba) ghi đè nếu mới hơn override img.
   - flowers.db và cms.db chỉ ĐỌC (mode=ro) — exporter không bao giờ ghi 2 DB này.
 
 Đường dẫn: qua env FLOWERS_DB / MEDIA_DIR / BRAND_DIR / FRONTEND_DIR (cms.js truyền
@@ -266,21 +267,29 @@ def make_thumb(src_path, out_path):
 
 # --- CMS (cms.db — chỉ đọc) ---------------------------------------------------
 def load_cms():
-    """Trả về (overrides, manual). cms.db chưa có → rỗng, export chạy bình thường."""
+    """Trả về (overrides, manual, clean). cms.db chưa có → rỗng, export chạy bình thường.
+
+    clean: {flower_id: 'uploads/clean/p<id>.<ext>'} — ảnh đã gỡ watermark bên thứ ba
+    và được duyệt tay trong /admin (bảng clean_imgs).
+    """
     if not CMS_DB.exists():
-        return {}, []
+        return {}, [], {}
     con = sqlite3.connect(f"file:{CMS_DB}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     overrides = {r["flower_id"]: dict(r) for r in con.execute("SELECT * FROM catalog_overrides")}
     # ASC vì main() prepend từng mẫu vào đầu catalog → mẫu mới nhất đứng đầu cùng
     manual = [dict(r) for r in con.execute("SELECT * FROM catalog_manual ORDER BY created_ts ASC, id ASC")]
+    try:
+        clean = {r["flower_id"]: dict(r) for r in con.execute("SELECT * FROM clean_imgs")}
+    except sqlite3.OperationalError:
+        clean = {}   # DB cũ chưa có bảng clean_imgs
     con.close()
-    return overrides, manual
+    return overrides, manual, clean
 
 # --- Main ---------------------------------------------------------------------
 def main():
     review_only = "--review" in sys.argv
-    overrides, manual = load_cms()
+    overrides, manual, clean = load_cms()
 
     db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
@@ -384,7 +393,17 @@ def main():
         else:
             ov = overrides.get(item["id"], {})
             row = next(r for r in rows if r["id"] == item["id"])
-            src = media_path(ov["img"]) if ov.get("img") else media_path(row["main_img"])
+            # Ảnh nguồn thumb: ảnh clean đã duyệt (đã gỡ watermark bên thứ ba, review
+            # trong /admin) thắng nếu tồn tại và không cũ hơn override img (người dùng
+            # đổi ảnh sau đó); không có clean → override img; không → main_img.
+            cl = clean.get(item["id"])
+            cl_p = (HERE / cl["img"]) if cl else None
+            if cl_p and cl_p.exists() and cl["created_ts"] >= int(ov.get("updated_ts") or 0):
+                src = cl_p
+            elif ov.get("img"):
+                src = media_path(ov["img"])
+            else:
+                src = media_path(row["main_img"])
         make_thumb(str(src), str(tmp))
         os.replace(tmp, dst)
         made += 1
