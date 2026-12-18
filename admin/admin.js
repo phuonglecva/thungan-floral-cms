@@ -396,7 +396,7 @@ async function refreshOverview() {
 }
 
 // ── Danh mục ─────────────────────────────────────────────────────────────────
-const CAT_FILTER = { q: '', type: '', state: 'all', page: 1 };
+const CAT_FILTER = { q: '', type: '', state: 'all', wm: 'all', page: 1 };
 const CAT_SEL = new Set();      // key dòng đã chọn: 'f:<flower_id>' | 'm:<manual_id>'
 const CAT_PAGE_SIZE = 24;
 let CAT_ITEMS = [];             // danh sách đã lọc + phân trang của lần render cuối (để select-all/bulk)
@@ -415,6 +415,7 @@ async function loadCatalog() {
     S.cat = cat;
     if (!S.ov) { S.ov = ov; S.csrf = ov.csrf; updateBadge(); }
     renderCatalog();
+    resumeWmPolling();
   } catch (e) {
     if (e.status === 401) return showLogin();
     pane.innerHTML = '<p class="empty">Lỗi: ' + esc(e.message) + '</p>';
@@ -441,6 +442,14 @@ function renderCatalog() {
         <option value="vis" ${CAT_FILTER.state === 'vis' ? 'selected' : ''}>Đang hiện</option>
         <option value="hid" ${CAT_FILTER.state === 'hid' ? 'selected' : ''}>Đã ẩn</option>
       </select>
+      <select id="catWm" title="Lọc theo trạng thái watermark">
+        <option value="all" ${CAT_FILTER.wm === 'all' ? 'selected' : ''}>Watermark: tất cả</option>
+        <option value="flagged" ${CAT_FILTER.wm === 'flagged' ? 'selected' : ''}>⚠ Có watermark</option>
+        <option value="clean" ${CAT_FILTER.wm === 'clean' ? 'selected' : ''}>✓ Đã gỡ sạch</option>
+        <option value="unscanned" ${CAT_FILTER.wm === 'unscanned' ? 'selected' : ''}>Chưa quét</option>
+      </select>
+      <button class="btn" id="btnWmScan" title="Dùng VLM quét watermark bên thứ ba trên toàn bộ ảnh (không tắt qwen4)">🔍 Quét watermark</button>
+      <span class="wm-stat" id="wmStat"></span>
       <button class="btn" id="viewTog" title="Đổi kiểu xem: lưới / mỗi hoa 1 dòng">${CAT_VIEW === 'rows' ? '▦ Lưới' : '☰ Dòng'}</button>
       <label class="check selall" title="Chọn toàn bộ kết quả lọc (kể cả các trang khác)">
         <input type="checkbox" id="selAll"> Chọn tất cả
@@ -460,6 +469,9 @@ function renderCatalog() {
   $('#catQ').addEventListener('input', (e) => { CAT_FILTER.q = e.target.value; CAT_FILTER.page = 1; renderGrid(); });
   $('#catType').addEventListener('change', (e) => { CAT_FILTER.type = e.target.value; CAT_FILTER.page = 1; renderGrid(); });
   $('#catState').addEventListener('change', (e) => { CAT_FILTER.state = e.target.value; CAT_FILTER.page = 1; renderGrid(); });
+  $('#catWm').addEventListener('change', (e) => { CAT_FILTER.wm = e.target.value; CAT_FILTER.page = 1; renderGrid(); });
+  $('#btnWmScan').addEventListener('click', () => startWmScan(false));
+  updateWmStat();
   $('#btnAddManual').addEventListener('click', () => openManualModal(null));
   $('#selAll').addEventListener('change', (e) => {
     if (e.target.checked) CAT_FILTERED_ALL.forEach((it) => CAT_SEL.add(it.key));
@@ -488,6 +500,7 @@ function filterCatalogItems() {
     if (CAT_FILTER.type && m.type !== CAT_FILTER.type) continue;
     if (CAT_FILTER.state === 'vis' && hid) continue;
     if (CAT_FILTER.state === 'hid' && !hid) continue;
+    if (CAT_FILTER.wm !== 'all') continue;   // mẫu tay không thuộc phạm vi quét watermark
     if (q && !(String(m.name).toLowerCase().includes(q) || String(m.type).toLowerCase().includes(q))) continue;
     items.push({ kind: 'm', key: 'm:' + m.id });
   }
@@ -497,6 +510,9 @@ function filterCatalogItems() {
     if (CAT_FILTER.type && flowerType(f) !== CAT_FILTER.type) continue;
     if (CAT_FILTER.state === 'vis' && hid) continue;
     if (CAT_FILTER.state === 'hid' && !hid) continue;
+    if (CAT_FILTER.wm === 'flagged' && !(f.wm && f.wm.hasWm && !f.clean)) continue;
+    if (CAT_FILTER.wm === 'clean' && !f.clean) continue;
+    if (CAT_FILTER.wm === 'unscanned' && f.wm) continue;
     if (q && !(flowerName(f).toLowerCase().includes(q) ||
       String(f.caption || '').toLowerCase().includes(q) ||
       String(f.id) === q.replace('#', ''))) continue;
@@ -528,6 +544,8 @@ function renderGrid() {
   grid.className = CAT_VIEW === 'rows' ? 'rows' : 'grid';
   grid.innerHTML = rows.join('') || '<p class="empty">Không có hoa khớp bộ lọc.</p>';
   grid.onclick = (e) => {
+    const act = e.target.closest('.wm-act');
+    if (act) { if (!act.disabled) wmAction(act.dataset.wmAct, act); return; } // nút WM → không mở modal sửa
     if (e.target.closest('.card-check')) return; // chọn dòng → không mở modal sửa
     const c = e.target.closest('.card, .row');
     if (!c) return;
@@ -570,11 +588,33 @@ function catInfo(it) {
   if (hidden) tags.push('<span class="tag t-hidden">đang ẩn</span>');
   if (isLowConf(f)) tags.push('<span class="tag t-ai">AI ' + esc(f.confidence) + '</span>');
   if (isUnpublished(f)) tags.push('<span class="tag t-unpub">chưa lên site</span>');
+  // Watermark: flag / đã gỡ sạch / job đang chạy
+  const wj = f.wmJob;
+  const wjActive = wj && WM_ACTIVE_STATUSES.includes(wj.status);
+  if (f.wm && f.wm.hasWm && !f.clean) {
+    tags.push(`<span class="tag t-wm" title="${esc(wmWhereText(f.wm))}">⚠ WM</span>`);
+  } else if (f.clean) {
+    tags.push('<span class="tag t-clean" title="Đã gỡ watermark bên thứ ba — ảnh này sẽ dùng khi lên site">✓ WM sạch</span>');
+  }
   tags.push('<span class="tag">' + f.nImg + ' ảnh</span>');
+  // Nút hành động WM (bấm vào không mở modal sửa — grid.onclick bắt riêng)
+  let wmAct = '';
+  if (f.wm && f.wm.hasWm && !f.clean) {
+    if (wjActive) {
+      wmAct = `<button class="btn small wm-act" type="button" disabled>⏳ đang gỡ…</button>`;
+    } else if (wj && wj.status === 'done') {
+      wmAct = `<button class="btn small wm-act" type="button" data-wm-act="review" data-wm-id="${wj.id}" data-wm-fid="${f.id}">🔍 Duyệt kết quả</button>`;
+    } else if (wj && wj.status === 'failed') {
+      wmAct = `<button class="btn small wm-act" type="button" data-wm-act="remove" data-wm-id="${f.id}" title="${esc(wj.err || 'job thất bại')}">🔁 Chạy lại</button>`;
+    } else {
+      wmAct = `<button class="btn small wm-act" type="button" data-wm-act="remove" data-wm-id="${f.id}" title="Qwen Edit gỡ watermark (tắt qwen4 tạm thời, tự bật lại)">✨ Gỡ watermark</button>`;
+    }
+  }
   return {
     key: it.key,
     hidden,
     cls: hidden ? 'is-hidden' : '',
+    wmAct,
     dataAttr: `data-id="${f.id}"`,
     img: img ? `<img src="${esc(thumb || img)}" alt="" loading="lazy"${thumb ? ` onerror="this.onerror=null;this.src='${esc(img)}'"` : ''}>` : '<div class="no-img">chưa có ảnh</div>',
     name: flowerName(f),
@@ -592,6 +632,7 @@ function cardHtml(o) {
         <div class="card-name">${esc(o.name)}</div>
         <div class="card-meta">${o.meta}</div>
         <div class="badges">${o.tags}</div>
+        ${o.wmAct || ''}
       </div>
     </div>`;
 }
@@ -603,7 +644,7 @@ function rowHtml(o) {
       <div class="row-img">${o.img}</div>
       <div class="row-name">${esc(o.name)}</div>
       <div class="row-meta">${o.meta}</div>
-      <div class="badges">${o.tags}</div>
+      <div class="badges">${o.tags}${o.wmAct || ''}</div>
     </div>`;
 }
 
@@ -690,6 +731,215 @@ async function bulkHidden(hidden) {
     if (e.status === 401) return showLogin();
     return toast(e.message, 'err');
   }
+}
+
+// ── Watermark: quét VLM → gỡ bằng Qwen Edit → duyệt tay ────────────────────────
+// Quét: wm_detect.py chạy detached trên qwen4 (:8082) — không tắt gì cả.
+// Gỡ: job Qwen Edit qua gpu_swap.sh (tắt qwen4 tạm thời) + watcher tự wake lại session.
+const WM_ACTIVE_STATUSES = ['queued', 'stopping_qwen4', 'starting_comfy', 'running', 'stopping_comfy', 'restarting_qwen4'];
+const WM = { scan: null };          // wm-scan-status gần nhất {running, scanned, flagged, flaggedOpen}
+let WM_SCAN_POLL = null;
+let WM_JOB_POLL = null;
+
+const wmWhereText = (ws) => (ws && ws.where ? 'Watermark ở: ' + ws.where : 'VLM phát hiện có watermark');
+
+// ── Phase 0: quét ─────────────────────────────────────────────────────────────
+async function startWmScan(all) {
+  try {
+    await api('POST', '/api/cms/wm-scan', all ? { all: true } : {});
+    toast(all ? 'Bắt đầu quét lại toàn bộ watermark…' : 'Bắt đầu quét watermark…', 'ok');
+    pollWmScan();
+  } catch (e) {
+    if (e.status === 401) return showLogin();
+    toast(e.message, 'err');
+  }
+}
+
+function pollWmScan() {
+  clearInterval(WM_SCAN_POLL);
+  const tick = async () => {
+    let st;
+    try { st = await api('GET', '/api/cms/wm-scan-status'); } catch { return; }
+    WM.scan = st;
+    updateWmStat();
+    if (!st.running) {
+      clearInterval(WM_SCAN_POLL); WM_SCAN_POLL = null;
+      toast(`Quét xong: ${st.flagged}/${st.scanned} ảnh có watermark` + (st.flaggedOpen ? ` · ${st.flaggedOpen} chờ gỡ` : ''), st.flagged ? 'err' : 'ok');
+      if (S.tab === 'catalog') await loadCatalog();
+    }
+  };
+  tick();
+  WM_SCAN_POLL = setInterval(tick, 4000);
+}
+
+// Dòng thống kê + nút trong toolbar danh mục
+function updateWmStat() {
+  const stat = $('#wmStat');
+  const btn = $('#btnWmScan');
+  if (!stat || !btn) return;
+  const flowers = S.cat ? S.cat.flowers : [];
+  const total = flowers.length;
+  const scanned = flowers.filter((f) => f.wm).length;
+  const flagged = flowers.filter((f) => f.wm && f.wm.hasWm).length;
+  const open = flowers.filter((f) => f.wm && f.wm.hasWm && !f.clean).length;
+  const running = !!(WM.scan && WM.scan.running);
+  if (running) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Đang quét…';
+    stat.innerHTML = `Đã quét <b>${WM.scan.scanned}</b>/${total} · <b>${WM.scan.flagged}</b> bị flag`;
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = '🔍 Quét watermark';
+  if (!total) { stat.innerHTML = ''; return; }
+  stat.innerHTML = `Đã quét <b>${scanned}</b>/${total} · <b class="${flagged ? 'wm-bad' : ''}">${flagged}</b> bị flag`
+    + (open ? ` · ${open} chờ gỡ` : '')
+    + (scanned >= total ? ` · <button class="btn link" id="wmRescan" title="Quét lại toàn bộ kể cả ảnh đã sạch">↻ Quét lại hết</button>` : '');
+  const rs = $('#wmRescan');
+  if (rs) rs.onclick = () => startWmScan(true);
+}
+
+// ── Phase 1: job gỡ watermark ─────────────────────────────────────────────────
+async function startWmJob(flowerId) {
+  try {
+    const r = await api('POST', '/api/cms/wm-job', { flower_id: flowerId });
+    toast(`Đã launch job gỡ watermark #${flowerId} — qwen4 tạm tắt, xong tự bật lại + tự wake phiên làm việc`, 'ok');
+    pollWmJob(r.job.id);
+  } catch (e) {
+    if (e.status === 401) return showLogin();
+    toast(e.message, 'err');
+  }
+}
+
+function pollWmJob(jobId) {
+  clearInterval(WM_JOB_POLL);
+  const tick = async () => {
+    let data;
+    try { data = await api('GET', '/api/cms/wm-job/' + jobId); } catch { return; }
+    const job = data.job;
+    if (job.status === 'done') {
+      clearInterval(WM_JOB_POLL); WM_JOB_POLL = null;
+      openWmReview(job);
+      return;
+    }
+    if (job.status === 'failed') {
+      clearInterval(WM_JOB_POLL); WM_JOB_POLL = null;
+      toast('Job gỡ watermark thất bại: ' + (job.err || 'xem render.log'), 'err');
+      if (S.tab === 'catalog') await loadCatalog();
+    }
+  };
+  tick();
+  WM_JOB_POLL = setInterval(tick, 6000);
+}
+
+// Khi (re)load danh mục: tiếp tục poll nếu còn job active / đợt quét đang chạy
+function resumeWmPolling() {
+  if (!WM_JOB_POLL && S.cat) {
+    const active = S.cat.flowers.filter((f) => f.wmJob && WM_ACTIVE_STATUSES.includes(f.wmJob.status));
+    if (active.length) pollWmJob(active[0].wmJob.id);
+  }
+  api('GET', '/api/cms/wm-scan-status').then((st) => {
+    WM.scan = st;
+    updateWmStat();
+    if (st.running && !WM_SCAN_POLL) pollWmScan();
+  }).catch(() => { /* ignore */ });
+}
+
+function wmAction(kind, el) {
+  if (kind === 'remove') return startWmJob(Number(el.dataset.wmId));
+  if (kind === 'review') return openWmReviewById(Number(el.dataset.wmId));
+}
+
+// ── Review: so sánh trước/sau + cảnh báo lệch màu ─────────────────────────────
+async function openWmReviewById(jobId) {
+  let job;
+  try { job = (await api('GET', '/api/cms/wm-job/' + jobId)).job; } catch (e) {
+    if (e.status === 401) return showLogin();
+    return toast(e.message, 'err');
+  }
+  if (job.status !== 'done' || !job.resultImg) return toast('Job chưa có kết quả', 'err');
+  openWmReview(job);
+}
+
+function openWmReview(job) {
+  const f = S.cat && S.cat.flowers.find((x) => x.id === job.flowerId);
+  const name = f ? flowerName(f) : 'Hoa #' + job.flowerId;
+  const beforeUrl = imgUrl(job.srcImg);
+  openModal(`
+    <div class="modal-head">
+      <h3>🔍 Duyệt kết quả gỡ watermark <span class="muted" style="font-size:14px">${esc(name)}</span></h3>
+      <button class="modal-x" id="mClose" title="Đóng">✕</button>
+    </div>
+    <p class="muted" style="margin:4px 0 10px">Job <code>${esc(job.jobName)}</code> · seed ${job.seed} · ${fmtTs(job.updatedTs)}.
+      Model generative nên màu có thể đổi — so kỹ rồi mới chọn.</p>
+    <div class="wm-compare">
+      <figure><figcaption>Trước (gốc)</figcaption><img src="${esc(beforeUrl)}" alt="Ảnh gốc"></figure>
+      <figure><figcaption>Sau (đã gỡ)</figcaption><img src="${esc(job.resultUrl)}" alt="Ảnh kết quả"></figure>
+    </div>
+    <p class="wm-delta" id="wmDelta">⏳ Đang tính độ lệch màu…</p>
+    <div class="row-actions">
+      <button class="btn solid" id="wmUse">✅ Dùng ảnh này</button>
+      <button class="btn" id="wmRerun">🔁 Chạy lại (seed mới)</button>
+      <button class="btn" id="wmKeep">↩ Giữ bản gốc</button>
+    </div>`);
+  $('#mClose').addEventListener('click', closeModal);
+
+  wmColorDelta(beforeUrl, job.resultUrl).then((d) => {
+    const el = $('#wmDelta');
+    if (!el) return;
+    if (d === null) { el.textContent = 'Không tính được độ lệch màu (lỗi tải ảnh) — tự soi nhé.'; return; }
+    const v = d.toFixed(1);
+    if (d < 6) el.innerHTML = `✅ Độ lệch màu không đáng kể (Δ≈${v}) — yên tâm dùng.`;
+    else if (d < 15) el.innerHTML = `⚠️ Lệch màu nhẹ (Δ≈${v}) — soi kỹ vùng hoa/nền trước khi dùng.`;
+    else el.innerHTML = `🚨 Lệch màu MẠNH (Δ≈${v}) — cân nhắc <b>Giữ bản gốc</b> hoặc chạy lại.`;
+  });
+
+  $('#wmUse').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/cms/wm-approve', { job_id: job.id });
+      closeModal();
+      toast('Đã duyệt — ảnh sạch sẽ được dùng khi "⬆ Lên site"', 'ok');
+      await loadCatalog();
+    } catch (e) { if (e.status === 401) return showLogin(); toast(e.message, 'err'); }
+  });
+  $('#wmRerun').addEventListener('click', () => {
+    closeModal();
+    startWmJob(job.flowerId);   // seed mới random phía server
+  });
+  $('#wmKeep').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/cms/wm-reject', { job_id: job.id });
+      closeModal();
+      toast('Đã giữ bản gốc — job được đánh dấu từ chối', 'ok');
+      await loadCatalog();
+    } catch (e) { if (e.status === 401) return showLogin(); toast(e.message, 'err'); }
+  });
+}
+
+// Độ lệch màu trung bình (0–255) giữa 2 ảnh, vẽ nhỏ xuống canvas 64×64
+function wmColorDelta(srcA, srcB) {
+  const load = (src) => new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = reject;
+    im.src = src;
+  });
+  return Promise.all([load(srcA), load(srcB)]).then(([a, b]) => {
+    const N = 64;
+    const ca = document.createElement('canvas'); ca.width = ca.height = N;
+    const cb = document.createElement('canvas'); cb.width = cb.height = N;
+    const xa = ca.getContext('2d', { willReadFrequently: true });
+    const xb = cb.getContext('2d', { willReadFrequently: true });
+    xa.drawImage(a, 0, 0, N, N);
+    xb.drawImage(b, 0, 0, N, N);
+    const da = xa.getImageData(0, 0, N, N).data;
+    const db = xb.getImageData(0, 0, N, N).data;
+    let sum = 0;
+    for (let i = 0; i < da.length; i += 4) {
+      sum += (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2])) / 3;
+    }
+    return sum / (N * N);
+  }).catch(() => null);
 }
 
 // ── Modal sửa hoa (override) ─────────────────────────────────────────────────

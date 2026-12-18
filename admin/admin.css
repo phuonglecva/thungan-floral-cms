@@ -314,7 +314,33 @@ body.selbar-on { padding-bottom: 92px; }
 .tag.t-hidden { border-color: rgba(52,37,34,.35); color: var(--ink); background: rgba(52,37,34,.06); }
 .tag.t-ai { border-color: rgba(185,94,53,.5); color: var(--warn); background: rgba(185,94,53,.07); }
 .tag.t-unpub { border-color: rgba(185,94,53,.5); color: var(--warn); background: rgba(185,94,53,.07); font-weight: 700; }
+.tag.t-wm { border-color: rgba(198,40,40,.55); color: #c62828; background: rgba(198,40,40,.07); font-weight: 700; }
+.tag.t-clean { border-color: rgba(46,125,79,.5); color: var(--ok); background: rgba(46,125,79,.08); font-weight: 700; }
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+
+/* ── Watermark: thanh công cụ + review ──────────────────────────────────── */
+.wm-stat { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.wm-stat b { color: var(--ink); }
+.wm-stat b.wm-bad { color: #c62828; }
+.btn.link {
+  background: none; border: none; color: var(--wine);
+  padding: 0 2px; font-size: 12.5px; text-decoration: underline; cursor: pointer;
+}
+.btn.link:hover { color: var(--wine-dark, #5a0f18); }
+.card-body .wm-act, .badges .wm-act { margin-top: 6px; width: 100%; }
+.badges .wm-act { margin-top: 0; width: auto; }
+.wm-act:disabled { opacity: .6; cursor: default; }
+.wm-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 10px 0; }
+.wm-compare figure { margin: 0; }
+.wm-compare figcaption {
+  font-size: 12px; font-weight: 700; color: var(--wine);
+  margin-bottom: 5px; text-transform: uppercase; letter-spacing: .04em;
+}
+.wm-compare img {
+  width: 100%; height: 300px; object-fit: contain;
+  background: #fff; border: 1px solid var(--rule); border-radius: 10px;
+}
+.wm-delta { font-size: 13.5px; margin: 4px 0 12px; color: var(--ink); }
 
 /* ── View dòng: mỗi hoa 1 hàng ─────────────────────────────────────────── */
 .rows { display: flex; flex-direction: column; gap: 8px; }
