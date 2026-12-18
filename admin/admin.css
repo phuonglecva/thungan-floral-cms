@@ -224,13 +224,22 @@ img { display: block; }
 .toolbar .selall input { width: 16px; height: 16px; }
 
 /* ── Chọn nhiều dòng + phân trang danh mục ─────────────────────────────── */
+/* thanh nổi đáy màn hình: phủ lên danh sách, KHÔNG đẩy layout */
 .selbar {
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+  width: min(760px, calc(100vw - 28px));
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  background: var(--paper); border: 1px solid var(--wine); border-radius: var(--radius);
-  padding: 9px 14px; margin-bottom: 14px;
+  background: var(--wine-deep); color: var(--cream);
+  border-radius: 14px; padding: 10px 16px;
+  box-shadow: 0 14px 38px rgba(52,37,34,.32);
+  z-index: 60;
+  animation: selbar-up .22s ease;
 }
-.selbar b { color: var(--wine); }
+@keyframes selbar-up { from { transform: translate(-50%, 110%); opacity: 0; } }
+.selbar b { color: #ffd9a0; }
 .selbar .sp { flex: 1; }
+/* chừa chỗ cuộn cuối trang để hàng cuối không bị thanh che */
+body.selbar-on { padding-bottom: 92px; }
 .card { position: relative; }
 .card-check {
   position: absolute; top: 8px; left: 8px; z-index: 2;

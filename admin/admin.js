@@ -629,6 +629,7 @@ function paintSelection() {
   const bar = $('#catSelBar');
   const n = CAT_SEL.size;
   bar.hidden = n === 0;
+  document.body.classList.toggle('selbar-on', n > 0);
   if (n) {
     const nF = [...CAT_SEL].filter((k) => k.startsWith('f:')).length;
     const nM = n - nF;
