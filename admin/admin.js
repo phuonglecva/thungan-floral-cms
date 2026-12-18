@@ -175,7 +175,7 @@ async function boot() {
     S.ov = ov;
     showApp();
     updateBadge();
-    await renderOverview();
+    switchTab(tabFromHash());
   } catch (e) {
     if (e.status === 401) showLogin();
     else { showLogin('Lỗi: ' + e.message); }
@@ -195,17 +195,30 @@ $('#tabs').addEventListener('click', (e) => {
   if (b) switchTab(b.dataset.tab);
 });
 
+const TABS = ['overview', 'shop', 'catalog', 'history'];
+const tabFromHash = () => {
+  const t = location.hash.slice(1);
+  return TABS.includes(t) ? t : 'overview';
+};
+
 function switchTab(tab) {
   S.tab = tab;
   $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
-  ['overview', 'shop', 'catalog', 'history'].forEach((t) => {
-    $('#tab-' + t).hidden = t !== tab;
-  });
+  TABS.forEach((t) => { $('#tab-' + t).hidden = t !== tab; });
+  // Deep-link: ghi tab hiện tại vào URL (push history để nút back/forward chạy được).
+  if (location.hash.slice(1) !== tab) location.hash = tab;
   if (tab === 'overview') renderOverview();
   if (tab === 'shop') renderShop();
   if (tab === 'catalog') loadCatalog();
   if (tab === 'history') loadHistory();
 }
+
+// Back/forward hoặc sửa tay hash -> chuyển tab tương ứng (không loop: S.tab đã khớp).
+window.addEventListener('hashchange', () => {
+  if ($('#app').hidden) return; // đang ở màn login, bỏ qua
+  const t = tabFromHash();
+  if (S.tab !== t) switchTab(t);
+});
 
 // ── Tổng quan ────────────────────────────────────────────────────────────────
 async function renderOverview() {
