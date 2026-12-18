@@ -394,6 +394,8 @@ const CAT_SEL = new Set();      // key dòng đã chọn: 'f:<flower_id>' | 'm:<
 const CAT_PAGE_SIZE = 24;
 let CAT_ITEMS = [];             // danh sách đã lọc + phân trang của lần render cuối (để select-all/bulk)
 let CAT_FILTERED_ALL = [];      // toàn bộ kết quả lọc (cross-page) — cho "Chọn tất cả"
+let CAT_VIEW = 'grid';          // 'grid' | 'rows' — mỗi hoa 1 dòng; nhớ qua localStorage
+try { CAT_VIEW = localStorage.getItem('tnf_cat_view') === 'rows' ? 'rows' : 'grid'; } catch (e) { /* private mode */ }
 
 async function loadCatalog() {
   const pane = $('#tab-catalog');
@@ -432,6 +434,7 @@ function renderCatalog() {
         <option value="vis" ${CAT_FILTER.state === 'vis' ? 'selected' : ''}>Đang hiện</option>
         <option value="hid" ${CAT_FILTER.state === 'hid' ? 'selected' : ''}>Đã ẩn</option>
       </select>
+      <button class="btn" id="viewTog" title="Đổi kiểu xem: lưới / mỗi hoa 1 dòng">${CAT_VIEW === 'rows' ? '▦ Lưới' : '☰ Dòng'}</button>
       <label class="check selall" title="Chọn toàn bộ kết quả lọc (kể cả các trang khác)">
         <input type="checkbox" id="selAll"> Chọn tất cả
       </label>
@@ -459,6 +462,12 @@ function renderCatalog() {
   $('#selClear').addEventListener('click', () => { CAT_SEL.clear(); paintSelection(); });
   $('#bulkHide').addEventListener('click', () => bulkHidden(1));
   $('#bulkShow').addEventListener('click', () => bulkHidden(0));
+  $('#viewTog').addEventListener('click', () => {
+    CAT_VIEW = CAT_VIEW === 'rows' ? 'grid' : 'rows';
+    try { localStorage.setItem('tnf_cat_view', CAT_VIEW); } catch (e) { /* ignore */ }
+    $('#viewTog').textContent = CAT_VIEW === 'rows' ? '▦ Lưới' : '☰ Dòng';
+    renderGrid();
+  });
   renderGrid();
 }
 
@@ -503,52 +512,17 @@ function renderGrid() {
   const items = filtered.slice(start, start + CAT_PAGE_SIZE);
   CAT_ITEMS = items;
 
-  const cards = items.map((it) => {
-    if (it.kind === 'm') {
-      const m = cat.manual.find((x) => x.id === it.key.slice(2));
-      if (!m) return '';
-      return cardHtml({
-        key: it.key,
-        hidden: !!m.hidden,
-        cls: m.hidden ? 'is-hidden' : '',
-        dataAttr: `data-mid="${esc(m.id)}"`,
-        img: imgUrl(m.img) ? `<img src="${esc(imgUrl(m.img))}" alt="" loading="lazy">` : '<div class="no-img">chưa có ảnh</div>',
-        name: m.name,
-        meta: `<span class="chip">${esc(m.type)}</span><span class="price">${fmtVND(m.price)}</span><span class="unit">/ ${esc(m.unit)}</span>`,
-        tags: `<span class="tag t-manual">thêm tay</span>${m.hidden ? '<span class="tag t-hidden">đang ẩn</span>' : ''}`,
-      });
-    }
-    const f = cat.flowers.find((x) => x.id === Number(it.key.slice(2)));
-    if (!f) return '';
-    const ov = f.override;
-    const hidden = !!(ov && ov.hidden);
-    const ovImg = ov && ov.img ? imgUrl(ov.img) : null;
-    const fullImg = f.mainImg ? imgUrl(f.mainImg) : null;
-    // Card ưu tiên thumb watermark nhẹ (images/p<id>.webp); chưa có thumb (mới, chưa publish) → onerror về ảnh gốc
-    const thumb = !ovImg && fullImg ? `/images/p${f.id}.webp` : null;
-    const img = ovImg || fullImg;
-    const tags = [];
-    if (ov) tags.push('<span class="tag t-edit">đã sửa</span>');
-    if (hidden) tags.push('<span class="tag t-hidden">đang ẩn</span>');
-    if (isLowConf(f)) tags.push('<span class="tag t-ai">AI ' + esc(f.confidence) + '</span>');
-    if (isUnpublished(f)) tags.push('<span class="tag t-unpub">chưa lên site</span>');
-    tags.push('<span class="tag">' + f.nImg + ' ảnh</span>');
-    return cardHtml({
-      key: it.key,
-      hidden,
-      cls: hidden ? 'is-hidden' : '',
-      dataAttr: `data-id="${f.id}"`,
-      img: img ? `<img src="${esc(thumb || img)}" alt="" loading="lazy"${thumb ? ` onerror="this.onerror=null;this.src='${esc(img)}'"` : ''}>` : '<div class="no-img">chưa có ảnh</div>',
-      name: flowerName(f),
-      meta: `<span class="chip">${esc(flowerType(f))}</span><span class="price">${fmtVND(flowerPrice(f))}</span><span class="unit">/ ${esc((ov && ov.unit) || f.unit || 'bó')}</span>`,
-      tags: tags.join(''),
-    });
+  const rows = items.map((it) => {
+    const info = catInfo(it);
+    if (!info) return '';
+    return CAT_VIEW === 'rows' ? rowHtml(info) : cardHtml(info);
   });
 
-  grid.innerHTML = cards.join('') || '<p class="empty">Không có hoa khớp bộ lọc.</p>';
+  grid.className = CAT_VIEW === 'rows' ? 'rows' : 'grid';
+  grid.innerHTML = rows.join('') || '<p class="empty">Không có hoa khớp bộ lọc.</p>';
   grid.onclick = (e) => {
     if (e.target.closest('.card-check')) return; // chọn dòng → không mở modal sửa
-    const c = e.target.closest('.card');
+    const c = e.target.closest('.card, .row');
     if (!c) return;
     if (c.dataset.mid) openManualModal(c.dataset.mid);
     else if (c.dataset.id) openFlowerModal(Number(c.dataset.id));
@@ -556,6 +530,50 @@ function renderGrid() {
 
   renderPager(filtered.length, pages);
   paintSelection();
+}
+
+// info chung cho 1 dòng (dùng cho cả view lưới lẫn view dòng)
+function catInfo(it) {
+  const cat = S.cat;
+  if (it.kind === 'm') {
+    const m = cat.manual.find((x) => x.id === it.key.slice(2));
+    if (!m) return null;
+    return {
+      key: it.key,
+      hidden: !!m.hidden,
+      cls: m.hidden ? 'is-hidden' : '',
+      dataAttr: `data-mid="${esc(m.id)}"`,
+      img: imgUrl(m.img) ? `<img src="${esc(imgUrl(m.img))}" alt="" loading="lazy">` : '<div class="no-img">chưa có ảnh</div>',
+      name: m.name,
+      meta: `<span class="chip">${esc(m.type)}</span><span class="price">${fmtVND(m.price)}</span><span class="unit">/ ${esc(m.unit)}</span>`,
+      tags: `<span class="tag t-manual">thêm tay</span>${m.hidden ? '<span class="tag t-hidden">đang ẩn</span>' : ''}`,
+    };
+  }
+  const f = cat.flowers.find((x) => x.id === Number(it.key.slice(2)));
+  if (!f) return null;
+  const ov = f.override;
+  const hidden = !!(ov && ov.hidden);
+  const ovImg = ov && ov.img ? imgUrl(ov.img) : null;
+  const fullImg = f.mainImg ? imgUrl(f.mainImg) : null;
+  // Card ưu tiên thumb watermark nhẹ (images/p<id>.webp); chưa có thumb (mới, chưa publish) → onerror về ảnh gốc
+  const thumb = !ovImg && fullImg ? `/images/p${f.id}.webp` : null;
+  const img = ovImg || fullImg;
+  const tags = [];
+  if (ov) tags.push('<span class="tag t-edit">đã sửa</span>');
+  if (hidden) tags.push('<span class="tag t-hidden">đang ẩn</span>');
+  if (isLowConf(f)) tags.push('<span class="tag t-ai">AI ' + esc(f.confidence) + '</span>');
+  if (isUnpublished(f)) tags.push('<span class="tag t-unpub">chưa lên site</span>');
+  tags.push('<span class="tag">' + f.nImg + ' ảnh</span>');
+  return {
+    key: it.key,
+    hidden,
+    cls: hidden ? 'is-hidden' : '',
+    dataAttr: `data-id="${f.id}"`,
+    img: img ? `<img src="${esc(thumb || img)}" alt="" loading="lazy"${thumb ? ` onerror="this.onerror=null;this.src='${esc(img)}'"` : ''}>` : '<div class="no-img">chưa có ảnh</div>',
+    name: flowerName(f),
+    meta: `<span class="chip">${esc(flowerType(f))}</span><span class="price">${fmtVND(flowerPrice(f))}</span><span class="unit">/ ${esc((ov && ov.unit) || f.unit || 'bó')}</span>`,
+    tags: tags.join(''),
+  };
 }
 
 function cardHtml(o) {
@@ -571,6 +589,17 @@ function cardHtml(o) {
     </div>`;
 }
 
+function rowHtml(o) {
+  return `
+    <div class="row ${o.cls}${CAT_SEL.has(o.key) ? ' sel' : ''}" ${o.dataAttr} title="Bấm để sửa">
+      <label class="card-check" title="Chọn dòng này"><input type="checkbox" data-key="${esc(o.key)}" ${CAT_SEL.has(o.key) ? 'checked' : ''}></label>
+      <div class="row-img">${o.img}</div>
+      <div class="row-name">${esc(o.name)}</div>
+      <div class="row-meta">${o.meta}</div>
+      <div class="badges">${o.tags}</div>
+    </div>`;
+}
+
 // Checkbox đổi trạng thái → chỉ paint lại, không re-render grid
 document.addEventListener('change', (e) => {
   const box = e.target.closest('#catGrid .card-check input');
@@ -582,7 +611,7 @@ document.addEventListener('change', (e) => {
 
 function paintSelection() {
   // Đồng bộ checkbox trong grid + class .sel (kể cả khi select-all)
-  document.querySelectorAll('#catGrid .card').forEach((c) => {
+  document.querySelectorAll('#catGrid .card, #catGrid .row').forEach((c) => {
     const box = c.querySelector('.card-check input');
     if (!box) return;
     const on = CAT_SEL.has(box.dataset.key);
